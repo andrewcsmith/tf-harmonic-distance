@@ -91,3 +91,70 @@ def test_rationalize_within_tolerance():
     vs = hd.vectors.VectorSpace(prime_limits=[6, 4, 3, 3], hd_limit=11.0, pd_bounds=(0.0, 1.0))
     res = hd.tenney.rationalize_within_tolerance(log_pitches, vs.vectors, t)
     np.testing.assert_array_equal(exp, res)
+
+
+def _reference_hd_aggregate(chord):
+    """Explicit numpy reference: sum of the harmonic distances over all pairs
+    of pitches (implicit 1/1 root included), divided by the voice count."""
+    chord = np.asarray(chord, dtype=np.float64)
+    logp = np.log2(hd.PRIMES[:chord.shape[1]])
+    pitches = np.vstack([np.zeros(chord.shape[1]), chord])
+    total = 0.0
+    for i in range(len(pitches)):
+        for j in range(i + 1, len(pitches)):
+            total += np.sum(np.abs((pitches[i] - pitches[j]) * logp))
+    return total / chord.shape[0]
+
+
+def test_hd_aggregate_matches_reference_1d(vs_321_1d):
+    chords = np.asarray(vs_321_1d.vectors)[:, None, :]
+    exp = np.array([_reference_hd_aggregate(c) for c in chords])
+    np.testing.assert_allclose(hd.hd_aggregate_graph(chords), exp, atol=1e-12)
+
+
+def test_hd_aggregate_matches_reference_2d(vs_321_2d):
+    chords = np.asarray(vs_321_2d.perms)
+    assert chords.shape[1] == 2
+    exp = np.array([_reference_hd_aggregate(c) for c in chords])
+    np.testing.assert_allclose(hd.hd_aggregate_graph(chords), exp, atol=1e-12)
+
+
+def test_hd_aggregate_matches_reference_3d(vs_321_1d):
+    # Random 3-voice chords drawn from the 1d fixture's vectors.
+    rng = np.random.default_rng(0)
+    vecs = np.asarray(vs_321_1d.vectors)
+    chords = vecs[rng.integers(0, len(vecs), size=(200, 3))]
+    exp = np.array([_reference_hd_aggregate(c) for c in chords])
+    np.testing.assert_allclose(hd.hd_aggregate_graph(chords), exp, atol=1e-12)
+
+
+def test_hd_aggregate_input_types_and_tracing(vs_321_2d):
+    chords = np.asarray(vs_321_2d.perms)[:50]
+    exp = np.array([_reference_hd_aggregate(c) for c in chords])
+    np.testing.assert_allclose(hd.hd_aggregate_graph(tf.constant(chords)), exp, atol=1e-12)
+    np.testing.assert_allclose(hd.hd_aggregate_graph(tf.Variable(chords)), exp, atol=1e-12)
+    traced = tf.function(hd.hd_aggregate_graph)
+    np.testing.assert_allclose(traced(chords), exp, atol=1e-12)
+
+
+def test_pd_aggregate_matches_reference(vs_321_2d):
+    chords = np.asarray(vs_321_2d.perms)
+    primes = np.asarray(hd.PRIMES[:chords.shape[-1]], dtype=np.float64)
+    exp = np.log2(np.prod(primes ** chords, axis=-1))
+    np.testing.assert_allclose(hd.tenney.pd_aggregate_graph(chords), exp, atol=1e-12)
+
+
+def test_pd_aggregate_graph_rows_do_not_depend_on_shape_or_position():
+    rng = np.random.default_rng(0)
+    base = rng.integers(-4, 5, size=(60, 5)).astype(np.float64)
+    table = hd.tenney.pd_aggregate_graph(base[:, None, :]).numpy()[:, 0]
+    for _ in range(40):
+        n, d = rng.integers(1, 300), rng.integers(1, 4)
+        idx = rng.integers(0, 60, size=(n, d))
+        np.testing.assert_array_equal(hd.tenney.pd_aggregate_graph(base[idx]).numpy(), table[idx])
+
+
+def test_pd_aggregate_graph_is_log2_of_the_ratio():
+    exps = np.asarray([[[-1.0, 1.0, 0.0], [-2.0, 0.0, 1.0]]])  # 3/2, 5/4
+    np.testing.assert_array_equal(
+        hd.tenney.pd_aggregate_graph(exps).numpy(), [np.log2([3 / 2, 5 / 4])])

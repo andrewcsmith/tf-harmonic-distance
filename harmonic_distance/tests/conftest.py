@@ -68,3 +68,71 @@ def vs_321_2d_polar_batched():
     return hd.vectors.VectorSpace(
         prime_limits=[3, 2, 1], dimensions=2, batch_size=512, materialize="none", polar=True
     )
+
+
+# One session space per materialization mode over the same candidates as
+# vs_321_2d (batch_size=64 so the host build crosses chunk boundaries).
+@pytest.fixture(scope="session")
+def vs_321_2d_summaries():
+    return hd.vectors.VectorSpace(
+        prime_limits=[3, 2, 1], dimensions=2, materialize="summaries", batch_size=64)
+
+
+@pytest.fixture(scope="session")
+def vs_321_2d_hds():
+    return hd.vectors.VectorSpace(
+        prime_limits=[3, 2, 1], dimensions=2, materialize="hds", batch_size=64)
+
+
+@pytest.fixture(scope="session")
+def vs_321_2d_polar_summaries():
+    return hd.vectors.VectorSpace(
+        prime_limits=[3, 2, 1], dimensions=2, materialize="summaries", polar=True, batch_size=64)
+
+
+@pytest.fixture(scope="session")
+def vs_321_2d_polar_hds():
+    return hd.vectors.VectorSpace(
+        prime_limits=[3, 2, 1], dimensions=2, materialize="hds", polar=True, batch_size=64)
+
+
+@pytest.fixture(scope="session")
+def vs_31_3d_none():
+    return hd.vectors.VectorSpace(prime_limits=[3, 1], dimensions=3, materialize="none")
+
+
+@pytest.fixture(scope="session")
+def vs_31_3d_summaries():
+    return hd.vectors.VectorSpace(prime_limits=[3, 1], dimensions=3, materialize="summaries")
+
+
+# Session WindowedSpaces (tables only; the list/search state they carry never changes an answer, so
+# tests that do not inspect that state share them). Built from the enumeration the tests name.
+@pytest.fixture(scope="session")
+def ws_321_3d():
+    from harmonic_distance.windowed import WindowedSpace
+    return WindowedSpace(prime_limits=[3, 2, 1], pd_bounds=(0.0, 4.0), hd_limit=9.0, dimensions=3)
+
+
+@pytest.fixture(scope="session")
+def ws_321_3d_polar():
+    from harmonic_distance.windowed import WindowedSpace
+    return WindowedSpace(prime_limits=[3, 2, 1], pd_bounds=(0.0, 4.0), hd_limit=9.0, dimensions=3, polar=True)
+
+
+@pytest.fixture(scope="session")
+def ws_19621_2d_polar():
+    from harmonic_distance.windowed import WindowedSpace
+    return WindowedSpace(prime_limits=[19, 6, 2, 1], pd_bounds=(0.0, 4.0), hd_limit=9.0, dimensions=2, polar=True)
+
+
+@pytest.fixture(scope="session")
+def ws_321_2d_host(vs_321_2d):
+    from harmonic_distance.windowed import WindowedSpace
+    return WindowedSpace(vs_321_2d.vectors, dimensions=2, reuse_lists=False)
+
+
+@pytest.fixture(scope="session")
+def ws_321_2d_polar_host(vs_321_2d_polar):
+    from harmonic_distance.windowed import WindowedSpace
+    return WindowedSpace(vs_321_2d_polar.vectors, dimensions=2, polar=True, reuse_lists=False)

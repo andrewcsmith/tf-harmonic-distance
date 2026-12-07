@@ -143,20 +143,38 @@ class Minimizer(tf.Module):
         self.active_mask.assign(mask)
     
     @tf.function
+    def masked_gradient(self):
+        """
+        Gradient of the loss w.r.t. log_pitches, with masked-out batch
+        elements zeroed. Reads curves/active_mask live every call.
+        """
+        with tf.GradientTape() as g:
+            loss = self.loss()
+        dz_dv = g.gradient(loss, self.log_pitches)
+        # tf.where, not multiplication: NaN * 0 would still be NaN.
+        active = self.active_mask[:, None] != 0.0
+        return tf.where(active, dz_dv, tf.zeros_like(dz_dv))
+
+    @tf.function
     def opt_minimize(self):
-        with tf.GradientTape(persistent=False) as g:
-            dz_dv = g.gradient(self.loss(), self.log_pitches)
-        dz_dv = dz_dv * self.active_mask[:, None]
-        self.opt.apply([dz_dv])
+        self.opt.apply([self.masked_gradient()])
+
+    def _not_converged(self, gradient):
+        return tf.nn.l2_loss(gradient) >= self.convergence_threshold
 
     @tf.function
     def minimize(self):
+        # One loss+gradient evaluation per iteration: the gradient computed
+        # for the convergence test is the one applied, and the next
+        # iteration's test gradient is computed after the update.
         self.step.assign(0)
         self.reinitialize_optimizer_state()
-        while self.stopping_op() and (self.max_iters == 0 or self.step < self.max_iters):
-            self.opt_minimize()
+        gradient = self.masked_gradient()
+        while self._not_converged(gradient) and (self.max_iters == 0 or self.step < self.max_iters):
+            self.opt.apply([gradient])
             self.step.assign_add(1)
             self.callbacks.on_train_batch_end(self.step)
+            gradient = self.masked_gradient()
 
     def snapshot_optimizer_state(self):
         self.initial_optimizer_state = [
@@ -182,14 +200,16 @@ class Minimizer(tf.Module):
                 self.writers.append(self.timestamped_writer(var=("/pitch{}".format(idx+1))))
         if log:
             self.write_values()
-        while self.stopping_op() and (self.max_iters == 0 or self.step < self.max_iters):
-            self.opt_minimize()
+        gradient = self.masked_gradient()
+        while self._not_converged(gradient) and (self.max_iters == 0 or self.step < self.max_iters):
+            self.opt.apply([gradient])
             self.step.assign_add(1)
             self.callbacks.on_train_batch_end(self.step)
+            gradient = self.masked_gradient()
             if log:
                 self.write_values()
         if log:
-            if self.stopping_op():
+            if self._not_converged(gradient):
                 with self.writers[0].as_default():
                     tf.summary.text("convergence", "did not converge", step=self.step)
             else:
@@ -199,18 +219,24 @@ class Minimizer(tf.Module):
     def timestamped_writer(self, var=''):
         return tf.summary.create_file_writer('logs/fit/' + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + var)
 
+    def gradient_norm(self):
+        """L2 loss (as the convergence test uses) of the masked gradient."""
+        return tf.nn.l2_loss(self.masked_gradient())
+
     def write_values(self):
+        """
+        Write loss/gradient-norm scalars to the main writer, and the first
+        batch row's loss and per-dimension pitch (in cents) to the per-pitch
+        writers. Only called when logging is on.
+        """
         current_loss = self.loss()
         with self.writers[0].as_default():
             tf.summary.scalar("loss", tf.reduce_mean(current_loss, axis=-1), step=self.step)
-            with tf.GradientTape() as g:
-                dz_dv = g.gradient(self.loss, self.log_pitches)
-            norms = tf.nn.l2_loss(dz_dv)
-            tf.summary.scalar("loss-norm", norms, step=self.step)
+            tf.summary.scalar("loss-norm", self.gradient_norm(), step=self.step)
         for idx, writer in enumerate(self.writers[1:]):
             with writer.as_default():
-                tf.summary.scalar("loss", current_loss[idx], step=self.step)
-                tf.summary.scalar("pitch-cents", self.log_pitches[idx] * 1200.0, step=self.step)
+                tf.summary.scalar("loss", current_loss[0], step=self.step)
+                tf.summary.scalar("pitch-cents", self.log_pitches[0, idx] * 1200.0, step=self.step)
 
     @tf.function
     def loss(self):
@@ -225,8 +251,4 @@ class Minimizer(tf.Module):
         Tensor that can be evaluated to see whether the variables have properly
         converged. 
         """
-        with tf.GradientTape() as g:
-            dz_dv = g.gradient(self.loss(), self.log_pitches)
-        dz_dv = dz_dv * self.active_mask[:, None]
-        norms = tf.nn.l2_loss(dz_dv)
-        return norms >= self.convergence_threshold
+        return self._not_converged(self.masked_gradient())

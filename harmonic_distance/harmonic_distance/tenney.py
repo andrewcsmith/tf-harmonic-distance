@@ -26,22 +26,57 @@ def hd_root_valence(vecs):
     return tf.reduce_sum(exploded_hd_graph(vecs)[:, 1:], axis=1)
 
 def hd_aggregate_graph(aggregates):
-    bases = get_bases(aggregates.shape[1] + 1)
-    def get_hd_sum(hd):
-        hd = tf.transpose(hd)
-        hd = tf.tensordot(hd, bases, 1)
-        hd = tf.abs(hd)
-        hd = tf.reduce_sum(hd, axis=0)
-        hd = tf.reduce_sum(hd, axis=0)
-        return hd
-    hds = exploded_hd_graph(aggregates)
-    return tf.map_fn(get_hd_sum, hds) / aggregates.shape[1]
+    """
+    Aggregate harmonic distance of each chord in `aggregates` ([N, D, P]
+    prime-exponent vectors): the sum of the harmonic distances over every
+    pair of pitches (including the implicit 1/1 root), divided by D.
+
+    Fully vectorized. Since log2 of a prime power is just the exponent times
+    log2(prime), each pairwise interval's per-prime log distances are a
+    linear combination (the combinatorial contour bases) of the voices'
+    weighted exponents, and the harmonic distance is the sum of their
+    absolute values. No pow/log and no per-row loop.
+    """
+    aggregates = tf.convert_to_tensor(aggregates, dtype=tf.float64)
+    n_voices = aggregates.shape[1]
+    n_primes = aggregates.shape[-1]
+    log_primes = tf.constant(np.log2(PRIMES[:n_primes]), dtype=tf.float64)
+    bases = tf.constant(get_bases(n_voices + 1), dtype=tf.float64)  # [D, pairs]
+    weighted = aggregates * log_primes                              # [N, D, P]
+    pairs = tf.einsum("ndp,dk->nkp", weighted, bases)               # [N, pairs, P]
+    return tf.reduce_sum(tf.abs(pairs), axis=[1, 2]) / n_voices
+
+# CPU transcendental kernels (pow, log) evaluate the tail of an array (length
+# mod the SIMD packet width) with a different code path than the body, so the
+# last bit of the result depends on where an element sits in the array.
+# Padding the rows to a multiple of a generous alignment puts every real
+# element on the same path.
+_ROW_ALIGNMENT = 64
 
 def pd_aggregate_graph(aggregates):
-    primes = tf.constant(PRIMES[:aggregates.shape[-1]], dtype=tf.float64)
-    pds = tf.pow(primes, aggregates)
-    pds = tf.reduce_prod(pds, 2)
-    return log2_graph(pds)
+    """
+    log2 pitch distance of each voice in `aggregates` ([N, D, P] exponents ->
+    [N, D]). Deliberately log2(prod(primes ** exponents)) rather than
+    sum(exponent * log2(prime)): the former is exact for ratios whose product
+    is exactly representable, so a voice sitting on log2(p/q) has bit-for-bit
+    zero distance to its candidate (and therefore exactly zero gradient).
+
+    The result for a given exponent row does not depend on the shape of
+    `aggregates` or the row's position in it (see _ROW_ALIGNMENT), so values
+    derived from a per-vector table are bit-identical to values computed over
+    whole permutation chunks.
+    """
+    aggregates = tf.convert_to_tensor(aggregates, dtype=tf.float64)
+    n_primes = aggregates.shape[-1]
+    primes = tf.constant(PRIMES[:n_primes], dtype=tf.float64)
+    rows = tf.reshape(aggregates, [-1, n_primes])
+    count = tf.shape(rows)[0]
+    padding = (-count) % _ROW_ALIGNMENT
+    rows = tf.pad(rows, [[0, padding], [0, 0]])
+    ratios = tf.reduce_prod(tf.pow(primes, rows), 1)
+    pds = tf.reshape(log2_graph(ratios)[:count], tf.shape(aggregates)[:-1])
+    pds.set_shape(aggregates.shape[:-1])
+    return pds
 
 def scaled_hd_graph(log_pitches, vectors, c=0.05, coeff=E):
     scales = scales_graph(log_pitches, vectors, c=c, coeff=coeff) + 2.0e-32

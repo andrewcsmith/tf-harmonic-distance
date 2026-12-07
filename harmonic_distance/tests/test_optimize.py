@@ -277,3 +277,188 @@ def test_minimizer_convergence_threshold_can_change_after_tracing(vs_31_1d):
 
     minimizer.set_convergence_threshold(1.0e-30)
     assert minimizer.stopping_op().numpy()
+
+
+def _reference_minimize(minimizer):
+    """The pre-optimization loop, built from the public stopping_op/opt_minimize."""
+    minimizer.step.assign(0)
+    minimizer.reinitialize_optimizer_state()
+    while minimizer.stopping_op() and (
+        int(minimizer.max_iters.numpy()) == 0 or int(minimizer.step.numpy()) < int(minimizer.max_iters.numpy())
+    ):
+        minimizer.opt_minimize()
+        minimizer.step.assign_add(1)
+
+
+def _paired_minimizers(vs, **kwargs):
+    ms = [hd.optimize.Minimizer(dimensions=2, batch_size=3, vs=vs, **kwargs) for _ in range(2)]
+    x0 = np.log2([[1.3, 1.6], [1.1, 1.9], [1.45, 1.2]])
+    for m in ms:
+        m.log_pitches.assign(x0)
+        m.set_curves([0.01, 0.02, 0.01])
+        m.set_active_mask([1, 0, 1])
+    return ms
+
+@pytest.mark.slow
+def test_minimize_matches_stopping_op_opt_minimize_reference(vs_321_2d):
+    new, ref = _paired_minimizers(vs_321_2d, max_iters=300, convergence_threshold=1.0e-2)
+    new.minimize()
+    _reference_minimize(ref)
+    assert int(new.step.numpy()) == int(ref.step.numpy()) > 0
+    np.testing.assert_allclose(new.log_pitches.numpy(), ref.log_pitches.numpy(), rtol=0, atol=1e-15)
+
+def test_minimize_matches_reference_when_capped(vs_321_2d):
+    new, ref = _paired_minimizers(vs_321_2d, max_iters=7, convergence_threshold=1.0e-300)
+    new.minimize()
+    _reference_minimize(ref)
+    assert int(new.step.numpy()) == int(ref.step.numpy()) == 7
+    np.testing.assert_allclose(new.log_pitches.numpy(), ref.log_pitches.numpy(), rtol=0, atol=1e-15)
+
+def test_minimize_converged_start_applies_no_updates(vs_31_1d):
+    minimizer = hd.optimize.Minimizer(
+        dimensions=1, batch_size=1, max_iters=0, convergence_threshold=1.0e9, vs=vs_31_1d
+    )
+    minimizer.log_pitches.assign([[np.log2(3/2) + 0.01]])
+    before = minimizer.log_pitches.numpy().copy()
+    minimizer.minimize()
+    assert int(minimizer.step.numpy()) == 0
+    np.testing.assert_array_equal(minimizer.log_pitches.numpy(), before)
+
+def test_minimize_evaluates_loss_once_per_iteration():
+    """
+    Count Python-level calls to the vector space's loss with functions run
+    eagerly (so tf.function bodies, including autograph'd while loops, execute
+    as plain Python and every loss evaluation is observable). With N applied
+    updates there must be exactly N + 1 evaluations: one initial gradient, and
+    one after each update (which doubles as the next convergence test).
+    The old stopping_op + opt_minimize loop would have made 2N + 1.
+    """
+    class CountingVS:
+        polar = False
+        calls = 0
+        def loss(self, log_pitches, curves=None):
+            CountingVS.calls += 1
+            return tf.reduce_sum(tf.square(log_pitches - 0.5), axis=-1) * curves[:, 0]
+
+    n = 5
+    minimizer = hd.optimize.Minimizer(
+        dimensions=1, batch_size=2, max_iters=n, convergence_threshold=1.0e-300, vs=CountingVS()
+    )
+    minimizer.log_pitches.assign([[0.1], [0.9]])
+    tf.config.run_functions_eagerly(True)
+    try:
+        CountingVS.calls = 0
+        minimizer.minimize()
+    finally:
+        tf.config.run_functions_eagerly(False)
+    assert int(minimizer.step.numpy()) == n
+    assert CountingVS.calls == n + 1
+
+
+# --- review fixes: exact fixed points and logging
+
+def _clone_with_budget(space, rows, batch_count):
+    import copy
+    clone = copy.copy(space)
+    clone.materialized_loss_elements = rows * batch_count * space.dimensions
+    return clone
+
+
+@pytest.mark.parametrize("space_name,rows", [
+    ("vs_321_2d", None), ("vs_321_2d", 7), ("vs_321_2d_batched", None),
+    ("vs_321_2d_summaries", None), ("vs_321_2d_hds", None)])
+def test_voice_on_exact_ratios_is_a_fixed_point_while_others_descend(request, space_name, rows):
+    space = request.getfixturevalue(space_name)
+    if rows is not None:
+        space = _clone_with_budget(space, rows, 2)
+    minimizer = hd.optimize.Minimizer(
+        dimensions=2, batch_size=2, max_iters=40, convergence_threshold=1.0e-300, vs=space)
+    exact = np.log2([3 / 2, 5 / 4])
+    start = np.stack([exact, np.log2([1.33, 1.21])])
+    minimizer.log_pitches.assign(start)
+    gradient = minimizer.masked_gradient().numpy()
+    np.testing.assert_array_equal(gradient[0], [0.0, 0.0])
+    assert np.all(np.abs(gradient[1]) > 1e-3)
+    minimizer.minimize()
+    assert int(minimizer.step.numpy()) == 40
+    after = minimizer.log_pitches.numpy()
+    np.testing.assert_array_equal(after[0], exact)
+    assert np.all(np.abs(after[1] - start[1]) > 1e-4)
+
+
+def test_gradient_norm_matches_masked_gradient(vs_321_2d):
+    minimizer = hd.optimize.Minimizer(dimensions=2, batch_size=3, vs=vs_321_2d)
+    minimizer.log_pitches.assign(np.log2([[1.3, 1.6], [1.1, 1.9], [1.45, 1.2]]))
+    minimizer.set_active_mask([1, 0, 1])
+    expected = tf.nn.l2_loss(minimizer.masked_gradient()).numpy()
+    assert expected > 0
+    np.testing.assert_allclose(minimizer.gradient_norm().numpy(), expected, rtol=1e-12)
+
+
+def test_minimize_logged_records_scalars_for_every_writer(vs_321_2d, monkeypatch):
+    # tf.summary.scalar needs TensorBoard (not a dependency), so record calls.
+    import contextlib
+    records = []
+
+    class FakeWriter:
+        def __init__(self, tag):
+            self.tag = tag
+        def as_default(self):
+            return contextlib.nullcontext()
+
+    def record(kind):
+        def fn(name, data, step=None, **kwargs):
+            records.append((kind, name, np.asarray(data), int(step)))
+        return fn
+
+    monkeypatch.setattr(tf.summary, "scalar", record("scalar"))
+    monkeypatch.setattr(tf.summary, "text", record("text"))
+    monkeypatch.setattr(
+        hd.optimize.Minimizer, "timestamped_writer", lambda self, var="": FakeWriter(var))
+    minimizer = hd.optimize.Minimizer(
+        dimensions=2, batch_size=1, max_iters=4, convergence_threshold=1.0e-300, vs=vs_321_2d)
+    minimizer.log_pitches.assign(np.log2([[1.3, 1.6]]))
+    minimizer.minimize_logged(log=True)
+    assert int(minimizer.step.numpy()) == 4
+    scalars = [r for r in records if r[0] == "scalar"]
+    names = [r[1] for r in scalars]
+    assert names.count("loss-norm") == 5 and names.count("pitch-cents") == 10
+    assert all(r[2].shape == () and np.isfinite(r[2]) for r in scalars)
+    assert records[-1][:2] == ("text", "convergence")
+
+
+def test_minimize_logged_writes_event_files(vs_321_2d, tmp_path, monkeypatch):
+    pytest.importorskip("tensorboard")
+    minimizer = hd.optimize.Minimizer(
+        dimensions=2, batch_size=1, max_iters=4, convergence_threshold=1.0e-300, vs=vs_321_2d)
+    minimizer.log_pitches.assign(np.log2([[1.3, 1.6]]))
+    monkeypatch.setattr(
+        hd.optimize.Minimizer, "timestamped_writer",
+        lambda self, var="": tf.summary.create_file_writer(str(tmp_path / ("run" + var.replace("/", "_")))))
+    minimizer.minimize_logged(log=True)
+    for writer in minimizer.writers:
+        writer.flush()
+    events = list(tmp_path.glob("*/events.out.tfevents*"))
+    assert len(events) == 3 and all(path.stat().st_size > 0 for path in events)
+
+
+@pytest.mark.parametrize("space_name", ["vs_321_2d", "vs_321_2d_batched"])
+def test_nan_in_masked_out_voice_does_not_poison_active_voices(request, space_name):
+    space = request.getfixturevalue(space_name)
+    minimizer = hd.optimize.Minimizer(
+        dimensions=2, batch_size=3, max_iters=5, convergence_threshold=1.0e-300, vs=space)
+    start = np.array([[0.3, 0.6], [np.nan, 0.2], [0.5, 0.25]])
+    minimizer.log_pitches.assign(start)
+    minimizer.set_active_mask([1, 0, 1])
+    gradient = minimizer.masked_gradient().numpy()
+    np.testing.assert_array_equal(gradient[1], [0.0, 0.0])
+    assert np.all(np.isfinite(gradient))
+    assert np.isfinite(minimizer.gradient_norm().numpy())
+    minimizer.minimize()
+    assert int(minimizer.step.numpy()) == 5
+    after = minimizer.log_pitches.numpy()
+    assert np.all(np.isfinite(after[[0, 2]]))
+    assert np.all(np.abs(after[[0, 2]] - start[[0, 2]]) > 0)
+    assert np.isnan(after[1, 0]) and after[1, 1] == 0.2
+    for var in minimizer.opt.variables:
+        assert np.all(np.isfinite(var.numpy()))
